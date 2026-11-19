@@ -54,6 +54,8 @@ Possible options:
 - **gh-pages-branch**: The branch name where the GitHub pages are deployed to (optional, default: gh-pages)
 - **enable-comment**: If 'true', the action adds a comment to the pull request that links the most recent preview. The comment is recreated after each commit that triggered the action (optional, default: true)
 
+The comment lists links to the pages whose Markdown sources under `docs-dir` are added/modified/deleted/renamed by the PR, comparing the latest commit against the base branch (`git diff`). It is recreated on every push, so it always shows the full set of pages touched by the PR. Changes to other files under `docs-dir` (images, snippets) and to `mkdocs.yml` are mentioned as notes.
+
 
 
 # Deploy Snapshot to GitHub Pages
@@ -154,8 +156,14 @@ This workflow triggers when a new arbitrary tag is created.
 It creates a stable documentation version with the tag's name that is not overridden by future deployments.
 
 Possible options:
-- **name**: A name for the documentation. This name must not contain any spaces. It is part of the final URL (required)
-- **title**: A title for the documentation (required)
-- **gh-pages-branch**: The branch name where the GitHub pages are deployed to (optional, default: gh-pages)
-- **stable**: If `true`, the action deploys a persistent version. Otherwise, future deployments override the current version (optional, default: `false`)
-- **aliases**: Aliases for the deployed version. An alias allows the specification of multiple names that point to the same version. For example, we can have a version `x.y.z` and an alias `latest` that redirects to `x.y.z`. This input may also be a list, e.g. `latest recent` (optional, default: `latest`)
+- **version**: Name of the documentation version. It must not contain spaces and is part of the final URL (required)
+- **title**: Title shown in the version selector (optional, default: the version)
+- **pages-branch**: The branch name where the GitHub pages are deployed to (optional, default: gh-pages)
+- **docs-dir**: Same as in mkdocs.yml (optional, default: docs)
+- **pip_dependencies**: Space-separated list of additional pip packages to install (optional)
+- **latest**: Which version the `latest` alias (and the root URL) points to (optional, default: `auto`)
+  - `auto`: the highest deployed release (`x.y.z` / `vx.y.z`, compared by version order - deploying an older backport release does not move it). While no release exists, it follows the most recent deployment.
+  - `true`: always point `latest` to this version
+  - `false`: never touch the alias
+
+PR previews never become `latest`.

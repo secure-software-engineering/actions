@@ -15,7 +15,7 @@ inputs:
     required: false
     default: 'true'
   latest-directory:
-    description: 'latest version to find the changed pages'
+    description: 'DEPRECATED / unused: changed pages are now derived from the PR source diff against the base branch'
     required: false
     default: 'latest'
   docs-dir:
@@ -92,135 +92,170 @@ runs:
       run: |
         git fetch origin gh-pages:${{ inputs.pages-branch }} || ( echo "gh-pages branch '${{ inputs.pages-branch }}' not found!"; exit 1 )
 
-    - name: Snapshot previous preview (for diffing against last comment)
-      if: inputs.enable-comment == 'true' && github.event.action != 'closed'
-      shell: bash
-      id: snapshot
-      run: |
-        # capture the pre-deploy state of this PR's preview, if it exists, so the
-        # next diff step can show only what changed since the last comment
-        if git cat-file -e ${{ inputs.pages-branch }}:${{ env.name }} 2>/dev/null; then
-          PREV_DIR=$(mktemp -d)
-          git archive ${{ inputs.pages-branch }} -- ${{ env.name }} | tar -x -C "${PREV_DIR}"
-          echo "has-previous=true" >> $GITHUB_OUTPUT
-          echo "dir=${PREV_DIR}" >> $GITHUB_OUTPUT
-        else
-          echo "has-previous=false" >> $GITHUB_OUTPUT
-        fi
-
     - name: Deploy the Preview
       shell: bash
       run: mike deploy --branch ${{ inputs.pages-branch }} --push --update-aliases -t "${{ env.title }}" --prop-set hidden=true ${{ env.name }}
 
-    - name: Ensure root redirect and latest alias (in case of first deployment in that repo)
+    - name: Ensure root redirect (in case of first deployment in that repo)
       shell: bash
       run: |
-        git fetch origin ${{ inputs.pages-branch }}
-        git branch -f ${{ inputs.pages-branch }} origin/${{ inputs.pages-branch }}
-        NEEDS_PUSH=false
+        git fetch origin "${PAGES_BRANCH}"
+        git branch -f "${PAGES_BRANCH}" "origin/${PAGES_BRANCH}"
 
-        # If no version is aliased as "latest" yet, point "latest" to this preview
-        if ! mike list --branch ${{ inputs.pages-branch }} 2>/dev/null | grep -q "\[latest\]"; then
-          mike alias --branch ${{ inputs.pages-branch }} ${{ env.name }} latest
-          NEEDS_PUSH=true
+        # Never alias a preview as "latest": it is deleted when the PR closes. The alias is
+        # managed by the deployment action. Only add the root redirect once "latest" exists.
+        if git show "${PAGES_BRANCH}:versions.json" 2>/dev/null | jq -e 'any(.[]; .aliases | index("latest"))' > /dev/null \
+           && ! git show "${PAGES_BRANCH}:index.html" > /dev/null 2>&1; then
+          mike set-default --branch "${PAGES_BRANCH}" --push latest
         fi
+      env:
+        PAGES_BRANCH: ${{ inputs.pages-branch }}
 
-        # If root has no index.html yet, set default to "latest"
-        if ! git show ${{ inputs.pages-branch }}:index.html > /dev/null 2>&1; then
-          mike set-default --branch ${{ inputs.pages-branch }} latest
-          NEEDS_PUSH=true
-        fi
-
-        if [ "$NEEDS_PUSH" = "true" ]; then
-          git push origin ${{ inputs.pages-branch }}
-        fi
-
-    - name: summarize changed files to create links to the updated pages
+    - name: summarize changed pages to create links to the updated pages
       if: inputs.enable-comment == 'true' && github.event.action != 'closed'
       shell: bash
       id: diff
       run: |
-        PREVIEW_DIR=$(mktemp -d)
-        git archive ${{ inputs.pages-branch }} | tar -x -C "${PREVIEW_DIR}"
-        cd "${PREVIEW_DIR}"
+        # Changed pages are derived from the PR's *source* diff: the latest commit vs. the
+        # base branch (git diff under docs-dir). Diffing built HTML is useless: every page
+        # embeds its mike version in the canonical URL and the (unpinned) theme stamps its
+        # version, asset hashes and inline icons into every page, so all pages would show
+        # up as modified. The built preview is only used to verify a source maps to a page.
+        WORK_DIR=$(mktemp -d)
+        git archive "${PAGES_BRANCH}" -- "${NAME}" | tar -x -C "${WORK_DIR}"
+        NEW_DIR="${WORK_DIR}/${NAME}"
 
-        # sanity checks
-        if [[ ! -d "${{ env.name }}" ]]; then
-          echo "summary=No documentation found for preview '${{ env.name }}'" >> $GITHUB_OUTPUT
-          exit 0;
+        if [[ ! -d "${NEW_DIR}" ]]; then
+          echo "summary=No documentation found for preview '${NAME}'" >> $GITHUB_OUTPUT
+          exit 0
         fi
 
-        if [[ "${{ steps.snapshot.outputs.has-previous }}" == "true" ]]; then
-          # a previous preview (and likely a previous comment) exists - diff against
-          # that instead of the released docs, so only changes since last comment show
-          rm -rf "${LATEST_DIR}"
-          cp -r "${{ steps.snapshot.outputs.dir }}/${{ env.name }}" "${LATEST_DIR}"
-        elif [[ ! -d "${LATEST_DIR}" ]]; then
-          echo "summary=This seems to be the first version of the documentation - no documentation found for '${LATEST_DIR}'." >> $GITHUB_OUTPUT
-          exit 0;
+        USE_DIR_URLS=true
+        if grep -Eq '^use_directory_urls:[[:space:]]*false' mkdocs.yml 2>/dev/null; then
+          USE_DIR_URLS=false
         fi
 
-        # strip the revision-date/author footer so a page that only got a fresh
-        # "last updated" stamp isn't reported as changed
-        find "${LATEST_DIR}" "${{ env.name }}" -name '*.html' -print0 | \
-          xargs -0 perl -0777 -pi -e 's{<span class="git-revision-date-localized-plugin[^"]*".*?</span>}{}gs'
+        ADDED=()
+        MODIFIED=()
+        DELETED=()
+        NOTES=()
 
-        DIFF_ALL=$(diff -qr "${LATEST_DIR}" "${{ env.name }}" | grep '\.html' || true)
-        DIFF_API=$(echo "$DIFF_ALL" | grep '/api/' || true)
-        DIFF=$(echo "$DIFF_ALL" | grep -v '/api/' || true)
+        # docs/foo/bar.md -> foo/bar/ (or foo/bar.html), docs/foo/index.md -> foo/
+        md_to_page() {
+          local p="${1#"${DOCS_DIR}"/}"
+          p="${p%.md}"
+          case "$p" in
+            index|README) echo "" ; return ;;
+            */index|*/README) echo "${p%/*}/" ; return ;;
+          esac
+          if [[ "$USE_DIR_URLS" == "true" ]]; then echo "${p}/"; else echo "${p}.html"; fi
+        }
 
-        CHANGES=""
-        ADDITIONS=""
-        DELETIONS=""
-        COUNT=0
-        TRUNCATED=false
-        MAX_FILES=10
+        # does the page exist in the given built site dir
+        page_exists() {
+          local dir="$1" page="$2"
+          if [[ -z "$page" || "$page" == */ ]]; then
+            [[ -f "${dir}/${page}index.html" ]]
+          else
+            [[ -f "${dir}/${page}" ]]
+          fi
+        }
 
-        # Sort files into categories
-        while IFS= read -r line; do
-          [[ -z "$line" ]] && continue
-          ((COUNT++, 1))
-          if [[ $COUNT -gt $MAX_FILES ]]; then
-            TRUNCATED=true
+        # PR checkout is the merge commit (base tip + PR head): its first parent is the
+        # base the PR is merged into. Otherwise fall back to the merge-base.
+        if [[ -n "${PR_HEAD_SHA}" && "$(git rev-parse -q --verify HEAD^2 2>/dev/null)" == "${PR_HEAD_SHA}" ]]; then
+          BASE=$(git rev-parse HEAD^1)
+        else
+          BASE=$(git merge-base "${PR_BASE_SHA}" HEAD 2>/dev/null || echo "${PR_BASE_SHA}")
+        fi
+
+        OTHER=()
+        while IFS=$'\t' read -r status path1 path2; do
+          [[ -z "$status" ]] && continue
+          if [[ "$path1" == mkdocs.yml || "$path1" == mkdocs.yaml ]]; then
+            NOTES+=("_Site configuration (\`${path1}\`) changed - navigation/layout of all pages may be affected_")
             continue
           fi
-          if [[ $line == Files* ]]; then
-            # Modified file
-            FILE_PATH=$(echo "$line" | sed -E "s|.* and ${{ env.name }}/(.*) differ|\1|")
-            URL="${{ env.base-url }}/${{ env.name }}/${FILE_PATH}"
-            CHANGES+="- [${FILE_PATH}](${URL})\n"
-          elif [[ $line == Only\ in\ ${{ env.name }}* ]]; then
-            # Added file
-            SUBDIR=$(echo "$line" | sed -E "s|Only in ${{ env.name }}/?([^:]*): .*|\1|")
-            FILE=$(echo "$line" | sed -E "s|.*: ||")
-            FILE_PATH="${SUBDIR:+${SUBDIR}/}${FILE}"
-            URL="${{ env.base-url }}/${{ env.name }}/${FILE_PATH}"
-            ADDITIONS+="- [${FILE_PATH}](${URL})\n"
-          elif [[ $line == Only\ in\ ${LATEST_DIR}* ]]; then
-            # Deleted file
-            SUBDIR=$(echo "$line" | sed -E "s|Only in ${LATEST_DIR}/?([^:]*): .*|\1|")
-            FILE=$(echo "$line" | sed -E "s|.*: ||")
-            FILE_PATH="${SUBDIR:+${SUBDIR}/}${FILE}"
-            DELETIONS+="- ~${FILE_PATH}~ \n"
+          case "$status" in
+            R*) old="$path1"; new="$path2" ;;
+            D*) old="$path1"; new="" ;;
+            A*) old=""; new="$path1" ;;
+            *)  old="$path1"; new="$path1" ;;
+          esac
+          ref="${new:-$old}"
+          [[ "$ref" == "${DOCS_DIR}/"* ]] || continue
+          if [[ "$ref" == "${DOCS_DIR}/api/"* ]]; then
+            NOTES+=("_Javadoc was updated_"); continue
           fi
-        done <<< "$DIFF"
+          if [[ "$ref" != *.md ]]; then
+            OTHER+=("$ref"); continue
+          fi
+          if [[ -n "$new" ]]; then
+            page=$(md_to_page "$new")
+            # skip sources that are not rendered as pages (e.g. excluded snippets)
+            page_exists "${NEW_DIR}" "$page" || { OTHER+=("$new"); continue; }
+            if [[ "$status" == A* || "$status" == R* ]]; then ADDED+=("$page"); else MODIFIED+=("$page"); fi
+          fi
+          if [[ -n "$old" && "$status" == [DR]* ]]; then
+            DELETED+=("$(md_to_page "$old")")
+          fi
+        done < <(git diff --name-status -M "${BASE}" HEAD -- "${DOCS_DIR}" mkdocs.yml mkdocs.yaml)
 
-        # Create summary
-        if [[ -n "$ADDITIONS" || -n "$CHANGES" || -n "$DELETIONS" || -n "$DIFF_API" ]]; then
+        if [[ ${#OTHER[@]} -gt 0 ]]; then
+          MORE=""
+          [[ ${#OTHER[@]} -gt 5 ]] && MORE="..."
+          NOTES+=("_${#OTHER[@]} other file(s) under \`${DOCS_DIR}\` changed (assets/snippets): $(printf '`%s` ' "${OTHER[@]:0:5}")${MORE}_")
+        fi
+
+        MAX_FILES=15
+        SHOWN=0
+        TOTAL=$(( ${#ADDED[@]} + ${#MODIFIED[@]} + ${#DELETED[@]} ))
+
+        render() {
+          local title="$1" link="$2"; shift 2
+          [[ $# -eq 0 ]] && return
+          local out=""
+          for page in "$@"; do
+            [[ $SHOWN -ge $MAX_FILES ]] && break
+            SHOWN=$((SHOWN + 1))
+            local label="${page:-/}"
+            if [[ "$link" == "true" ]]; then
+              out+="- [${label}](${BASE_URL}/${NAME}/${page})\n"
+            else
+              out+="- ~${label}~\n"
+            fi
+          done
+          [[ -n "$out" ]] && echo -e "*${title}*\n${out}"
+          return 0
+        }
+
+        # dedupe notes
+        mapfile -t NOTES < <(printf '%s\n' "${NOTES[@]}" | awk 'NF && !seen[$0]++')
+
+        if [[ $TOTAL -gt 0 || ${#NOTES[@]} -gt 0 ]]; then
           {
             echo "summary<<EOF"
-            [[ -n "$ADDITIONS" ]] && echo -e "*New*\n$ADDITIONS\n"
-            [[ -n "$CHANGES" ]]   && echo -e "*Modified*\n$CHANGES\n"
-            [[ -n "$DELETIONS" ]] && echo -e "*Deleted*\n$DELETIONS\n"
-            [[ "$TRUNCATED" == "true" ]] && echo -e "_... and $((COUNT - MAX_FILES)) more files not shown_\n"
-            [[ -n "$DIFF_API" ]] && echo -e "_Javadoc was updated_\n"
+            if [[ $TOTAL -gt 0 ]]; then
+              echo -e "Pages changed by this PR (compared to the base branch):\n"
+              render "New" true "${ADDED[@]}"
+              render "Modified" true "${MODIFIED[@]}"
+              render "Deleted" false "${DELETED[@]}"
+              [[ $TOTAL -gt $MAX_FILES ]] && echo -e "_... and $((TOTAL - MAX_FILES)) more pages not shown_\n"
+            fi
+            for n in "${NOTES[@]}"; do echo -e "${n}\n"; done
             echo "EOF"
             echo "has-changes=true"
           } >> $GITHUB_OUTPUT
         fi
 
       env:
-        LATEST_DIR: ${{ inputs.latest-directory }}
+        NAME: ${{ env.name }}
+        BASE_URL: ${{ env.base-url }}
+        PAGES_BRANCH: ${{ inputs.pages-branch }}
+        DOCS_DIR: ${{ inputs.docs-dir }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
 
     - name: Comment Link to Preview
       if: inputs.enable-comment == 'true' && github.event.action != 'closed' && steps.diff.outputs.has-changes == 'true'

@@ -5,6 +5,18 @@ inputs:
   version:
     description: 'Version of the deployed artifact '
     required: true
+  title:
+    description: 'Title shown in the version selector (default: the version)'
+    required: false
+    default: ''
+  latest:
+    description: >-
+      Which version the "latest" alias points to.
+      auto (default): the highest deployed release (x.y.z / vx.y.z); while there is no release yet it
+      follows the most recently deployed version.
+      true: always point "latest" to this version. false: never touch the alias.
+    required: false
+    default: 'auto'
   pages-branch:
     description: 'The branch name where the gh pages are deployed to (default: gh-pages)'
     required: false
@@ -80,8 +92,53 @@ runs:
 
     - name: Deploy the Documentation
       shell: bash
-      run: mike deploy --branch ${{ inputs.pages-branch }} --push --update-aliases -t "latest" ${{ inputs.version }}
+      run: mike deploy --branch "${PAGES_BRANCH}" --push -t "${TITLE:-${VERSION}}" "${VERSION}"
+      env:
+        PAGES_BRANCH: ${{ inputs.pages-branch }}
+        VERSION: ${{ inputs.version }}
+        TITLE: ${{ inputs.title }}
 
-    - name: Set default documentation version
+    - name: Update "latest" alias and default version
       shell: bash
-      run: mike set-default --branch ${{ inputs.pages-branch }} --push latest
+      run: |
+        RELEASE_RE='^v?[0-9]+\.[0-9]+(\.[0-9]+)?$'
+        versions() { git show "${PAGES_BRANCH}:versions.json" 2>/dev/null || echo '[]'; }
+        CURRENT=$(versions | jq -r '.[] | select(.aliases | index("latest")) | .version' | head -1)
+
+        case "${LATEST_MODE}" in
+          true)  TARGET="${VERSION}" ;;
+          false) TARGET="${CURRENT}" ;;
+          auto)
+            # highest release by version order - an older (backport) release won't take over "latest"
+            TARGET=$(versions | jq -r '.[].version' | { grep -E "${RELEASE_RE}" || true; } | sed 's/^v//' | sort -V | tail -1)
+            if [[ -n "${TARGET}" ]]; then
+              # map back to the deployed name (it may carry a leading "v")
+              TARGET=$(versions | jq -r '.[].version' | grep -xE "v?${TARGET//./\\.}" | head -1)
+            else
+              # no release yet: follow the most recent deployment
+              TARGET="${VERSION}"
+            fi
+            ;;
+          *) echo "::error::invalid value for input 'latest': '${LATEST_MODE}' (expected auto|true|false)"; exit 1 ;;
+        esac
+
+        CHANGED=false
+        if [[ -n "${TARGET}" && "${TARGET}" != "${CURRENT}" ]]; then
+          echo "Pointing 'latest' to '${TARGET}' (was: '${CURRENT:-<none>}')"
+          mike alias --branch "${PAGES_BRANCH}" --update-aliases "${TARGET}" latest
+          CHANGED=true
+        fi
+
+        # root redirect -> latest (only once "latest" exists)
+        if [[ -n "${TARGET}" ]] && ! git show "${PAGES_BRANCH}:index.html" > /dev/null 2>&1; then
+          mike set-default --branch "${PAGES_BRANCH}" latest
+          CHANGED=true
+        fi
+
+        if [[ "${CHANGED}" == "true" ]]; then
+          git push origin "${PAGES_BRANCH}"
+        fi
+      env:
+        PAGES_BRANCH: ${{ inputs.pages-branch }}
+        VERSION: ${{ inputs.version }}
+        LATEST_MODE: ${{ inputs.latest }}
