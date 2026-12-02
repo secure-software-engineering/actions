@@ -164,8 +164,58 @@ jobs:
             echo "is_release=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Release on Maven Central
+      - name: Check whether version is already on Maven Central
+        # A prior run can upload + publish the deployment but still fail before the
+        # tag step - e.g. the deploy plugin's wait for "published" times out
+        # (central-publishing-maven-plugin waitMaxTime defaults to 1800s) while
+        # Central finishes publishing afterwards. Central artifacts are immutable,
+        # so re-deploying fails with "already exists". Detect that case and skip
+        # straight to tagging instead.
+        id: central
         if: steps.version.outputs.is_release == 'true'
+        env:
+          MAVEN_USERNAME: ${{ secrets.maven_username }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.maven_central_token }}
+          CURRENT_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -uo pipefail
+          # -N: root project only (the reactor's top-level POM)
+          eval_root() {
+            mvn -N -ntp org.apache.maven.plugins:maven-help-plugin:2.1.1:evaluate -Dexpression="$1" -DforceStdout 2>/dev/null | grep -v '^\[' | tail -1
+          }
+          GROUP_ID=$(eval_root project.groupId)
+          ARTIFACT_ID=$(eval_root project.artifactId)
+          echo "Checking ${GROUP_ID}:${ARTIFACT_ID}:${CURRENT_VERSION} on Maven Central"
+
+          PUBLISHED=false
+
+          # 1) Central Portal API - authoritative, no repo1 sync lag
+          AUTH=$(printf '%s:%s' "$MAVEN_USERNAME" "$MAVEN_CENTRAL_TOKEN" | base64 -w0)
+          RESP=$(curl -fsS -G \
+            -H "Authorization: Bearer ${AUTH}" \
+            --data-urlencode "namespace=${GROUP_ID}" \
+            --data-urlencode "name=${ARTIFACT_ID}" \
+            --data-urlencode "version=${CURRENT_VERSION}" \
+            "https://central.sonatype.com/api/v1/publisher/published" 2>/dev/null || true)
+          if echo "$RESP" | grep -q '"published"[[:space:]]*:[[:space:]]*true'; then
+            PUBLISHED=true
+          fi
+
+          # 2) Fallback: public repository
+          if [[ "$PUBLISHED" != "true" ]]; then
+            POM_URL="https://repo1.maven.org/maven2/${GROUP_ID//.//}/${ARTIFACT_ID}/${CURRENT_VERSION}/${ARTIFACT_ID}-${CURRENT_VERSION}.pom"
+            if curl -fsSI "$POM_URL" >/dev/null 2>&1; then
+              PUBLISHED=true
+            fi
+          fi
+
+          echo "already_published=$PUBLISHED" >> "$GITHUB_OUTPUT"
+          if [[ "$PUBLISHED" == "true" ]]; then
+            echo "::warning::${GROUP_ID}:${ARTIFACT_ID}:${CURRENT_VERSION} is already published on Maven Central (likely by an earlier run that failed after deploying). Skipping deploy and continuing with tag + GitHub release."
+          fi
+
+      - name: Release on Maven Central
+        if: steps.version.outputs.is_release == 'true' && steps.central.outputs.already_published != 'true'
         run: |
           set -uo pipefail
           # -U force updates just to make sure we are using latest dependencies
@@ -180,8 +230,8 @@ jobs:
             # some modules published, others not. Maven Central artifacts are immutable,
             # so a retry can hit "already exists" for whichever modules got through.
             echo "::error::mvn deploy failed (exit $STATUS)."
-            echo "If the error above mentions artifacts already existing, a previous run likely partially published this version before failing - Central artifacts are immutable, so a retry can't safely resume."
-            echo "In that case: bump to a new version and re-run the release process instead of retrying this one."
+            echo "If the error above mentions artifacts already existing, a previous run already uploaded this version. If Central is still publishing it, re-run this job once it shows as published - the check above will then skip the deploy and only tag/release."
+            echo "If the earlier upload was only partial (some modules missing), bump to a new version and re-run the release process instead."
             exit "$STATUS"
           fi
         env:
