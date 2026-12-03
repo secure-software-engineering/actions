@@ -143,12 +143,13 @@ jobs:
           minor: ${{ steps.mvn_version.outputs.minor }}
           patch: ${{ steps.mvn_version.outputs.patch }}
 
-      - name: Determine version and check for existing tag
+      - name: Determine version and check for existing tag / GitHub release
         id: version
         env:
           CURRENT_VERSION: ${{ steps.mvn_version.outputs.version }}
           IS_SNAPSHOT: ${{ steps.mvn_version.outputs.is_snapshot }}
           TAG_NAME: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           echo "version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
@@ -157,11 +158,32 @@ jobs:
           if [[ "$IS_SNAPSHOT" == "true" ]]; then
             echo "is_release=false" >> "$GITHUB_OUTPUT"
             echo "::notice::${{ inputs.head_branch }} is still on a SNAPSHOT version ($CURRENT_VERSION) after a release/prep merge; skipping release."
-          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG_NAME" >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          # Tag and GitHub release are checked separately: a prior run can push the
+          # tag and still fail creating the release. Only a version with BOTH is
+          # fully released; otherwise resume with whatever is missing (the deploy
+          # itself is guarded by the Maven Central check below).
+          TAG_EXISTS=false
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG_NAME" >/dev/null 2>&1; then
+            TAG_EXISTS=true
+          fi
+          RELEASE_EXISTS=false
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            RELEASE_EXISTS=true
+          fi
+          echo "tag_exists=$TAG_EXISTS" >> "$GITHUB_OUTPUT"
+          echo "release_exists=$RELEASE_EXISTS" >> "$GITHUB_OUTPUT"
+
+          if [[ "$TAG_EXISTS" == "true" && "$RELEASE_EXISTS" == "true" ]]; then
             echo "is_release=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Tag $TAG_NAME already exists; skipping release (version already released)."
+            echo "::notice::Tag and GitHub release $TAG_NAME already exist; skipping release (version already released)."
           else
             echo "is_release=true" >> "$GITHUB_OUTPUT"
+            if [[ "$TAG_EXISTS" == "true" ]]; then
+              echo "::warning::Tag $TAG_NAME exists but its GitHub release is missing (earlier run failed partway); resuming."
+            fi
           fi
 
       - name: Check whether version is already on Maven Central
@@ -240,7 +262,7 @@ jobs:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.gpg_passphrase }}
 
       - name: Tag the release version
-        if: success() && steps.version.outputs.is_release == 'true'
+        if: success() && steps.version.outputs.is_release == 'true' && steps.version.outputs.tag_exists != 'true'
         env:
           ACTOR: ${{ github.actor }}
           CURRENT_VERSION: ${{ steps.version.outputs.version }}
@@ -251,10 +273,19 @@ jobs:
           git config --global user.name "$ACTOR"
 
           git tag -a "$TAG_NAME" -m "version $CURRENT_VERSION"
-          git push origin "$TAG_NAME"
+          if ! git push origin "$TAG_NAME"; then
+            # Tolerate a concurrent/earlier push of the same tag on the same commit
+            REMOTE_SHA=$(git ls-remote origin "refs/tags/${TAG_NAME}^{}" | cut -f1)
+            if [[ -n "$REMOTE_SHA" && "$REMOTE_SHA" == "$(git rev-parse HEAD)" ]]; then
+              echo "::warning::Tag $TAG_NAME already on origin at HEAD; continuing."
+            else
+              echo "::error::Pushing tag $TAG_NAME failed (remote tag points to '${REMOTE_SHA:-<none>}', HEAD is $(git rev-parse HEAD))."
+              exit 1
+            fi
+          fi
 
       - name: Create GitHub release
-        if: success() && steps.version.outputs.is_release == 'true'
+        if: success() && steps.version.outputs.is_release == 'true' && steps.version.outputs.release_exists != 'true'
         run: |
           gh release create "$TAG_NAME" --title "$TAG_NAME" --generate-notes
         env:
