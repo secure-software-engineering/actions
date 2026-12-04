@@ -89,15 +89,26 @@ jobs:
             exit 0
           fi
 
-          # Oldest unreleased commit must itself be past the age threshold -
-          # this debounces the release so it doesn't fire on every small
-          # change, only once something has been sitting unreleased a while.
+          # The oldest unreleased change must have been waiting past the age
+          # threshold - this debounces the release so it doesn't fire on every
+          # small change, only once something has been sitting unreleased a
+          # while.
+          # A commit's own date is not when it reached the branch: a pull
+          # request merged by fast-forward or rebase keeps the dates of its
+          # commits, which can be weeks older than the last release. So a
+          # change counts as waiting only since the later of its commit date
+          # and the release tag's creation (tagger date for an annotated tag,
+          # commit date for a lightweight one).
           # tail (not head) reads all input - head would close the pipe early,
-          # git gets SIGPIPE and pipefail turns that into exit 141.
-          oldest_epoch=$(git log --format=%ct "${latest_tag}..origin/${HEAD_BRANCH}" | tail -1)
+          # sort/git get SIGPIPE and pipefail turns that into exit 141.
+          oldest_epoch=$(git log --format=%ct "${latest_tag}..origin/${HEAD_BRANCH}" | sort -rn | tail -1)
+          tag_epoch=$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/${latest_tag}")
+          if [ -n "$tag_epoch" ] && [ "$tag_epoch" -gt "$oldest_epoch" ]; then
+            oldest_epoch=$tag_epoch
+          fi
           age_days=$(( ( $(date -u +%s) - oldest_epoch ) / 86400 ))
           if [ "$age_days" -lt "$RELEASE_READY_AGE_DAYS" ]; then
-            echo "Oldest unreleased commit is only $age_days day(s) old, not yet ${RELEASE_READY_AGE_DAYS}. Skipping."
+            echo "Oldest unreleased change has waited only $age_days day(s) since ${latest_tag} or its commit, not yet ${RELEASE_READY_AGE_DAYS}. Skipping."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -118,6 +129,9 @@ jobs:
     name: Open scheduled release PR
     needs: check-changes
     if: needs.check-changes.outputs.should_release == 'true'
+    permissions:
+      contents: read
+      pull-requests: write   # maven-release-prepare approves the PR it opens
     uses: secure-software-engineering/actions/.github/workflows/maven-release-prepare.yml@develop
     with:
       release_type: ${{ inputs.release_type }}
@@ -125,6 +139,7 @@ jobs:
       java_version: ${{ inputs.java_version }}
       java_distribution: ${{ inputs.java_distribution }}
       tag_pattern: ${{ inputs.tag_pattern }}
+      stale_pr_age_days: ${{ inputs.stale_pr_age_days }}
     secrets:
       release_pat: ${{ secrets.release_pat }}
 
@@ -136,9 +151,14 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      pull-requests: read
+      # GITHUB_TOKEN re-approves the release PR right before merging it, in
+      # case update-branch or a title-sync push dismissed the approval given
+      # when it was opened. The PR is authored by the release_pat owner, who
+      # cannot approve their own PR.
+      pull-requests: write
     env:
       GH_TOKEN: ${{ secrets.release_pat }}
+      APPROVE_TOKEN: ${{ github.token }}
       HEAD_BRANCH: ${{ inputs.head_branch }}
       AGE_DAYS: ${{ inputs.stale_pr_age_days }}
     steps:
@@ -151,9 +171,10 @@ jobs:
           bot_login=$(gh api user --jq '.login')
 
           release_prs=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$HEAD_BRANCH" --state open \
-            --json number,title,createdAt,author,isDraft,headRefName \
+            --json number,title,createdAt,author,isDraft,isCrossRepository,headRefName \
             | jq --arg bot "$bot_login" \
               '[.[] | select(.author.login == $bot and .isDraft == false
+                and .isCrossRepository == false
                 and (.headRefName | startswith("release/prep-")))]')
 
           echo "$release_prs" | jq -c '.[]' | while read -r pr; do
@@ -184,11 +205,13 @@ jobs:
             # while this PR was waiting to become stale.
             mergeable_state=""
             is_draft="false"
+            head_sha=""
             for attempt in 1 2 3 4 5; do
               sleep 5
-              state_json=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergeStateStatus,isDraft)
+              state_json=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergeStateStatus,isDraft,headRefOid)
               mergeable_state=$(echo "$state_json" | jq -r '.mergeStateStatus')
               is_draft=$(echo "$state_json" | jq -r '.isDraft')
+              head_sha=$(echo "$state_json" | jq -r '.headRefOid')
               if [ "$mergeable_state" != "UNKNOWN" ]; then
                 break
               fi
@@ -204,7 +227,36 @@ jobs:
               continue
             fi
 
-            if ! gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --merge; then
+            # Approve only a pure version bump: every changed file is a
+            # pom.xml and every changed line is a <version> element. Anything
+            # else pushed to the release branch needs a human review.
+            files_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/files" | jq -s 'add')
+            unexpected=$(echo "$files_json" | jq -r '
+              .[] | select(
+                (.filename | test("(^|/)pom\\.xml$") | not)
+                or .status != "modified"
+                or (.patch == null)
+                or ([.patch | split("\n")[] | select(test("^[-+]"))]
+                    | any(test("^[-+]\\s*<version>[^<]*</version>\\s*$") | not))
+              ) | .filename')
+            if [ -n "$unexpected" ]; then
+              echo "PR #$number changes more than <version> elements in pom.xml files, leaving open for manual review:"
+              echo "$unexpected"
+              continue
+            fi
+
+            # Approve after update-branch, so that a "require approval of the
+            # most recent push" rule does not dismiss the approval. Needs the
+            # repo/org setting "Allow GitHub Actions to create and approve pull
+            # requests"; without it the merge below fails if a review is required.
+            if ! GH_TOKEN="$APPROVE_TOKEN" gh pr review "$number" --repo "$GITHUB_REPOSITORY" --approve \
+                --body "Approved by the release schedule: open for ${AGE_DAYS}+ day(s), not a draft, and only bumps <version> in pom.xml files."; then
+              echo "Could not approve PR #$number as github-actions[bot], trying to merge anyway."
+            fi
+
+            # --match-head-commit: merge exactly the commit checked above, not
+            # anything pushed since.
+            if ! gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$head_sha"; then
               echo "PR #$number could not be merged yet (likely pending required checks/reviews). Will retry on the next scheduled run."
               continue
             fi

@@ -27,6 +27,11 @@ on:
         required: false
         type: string
         default: 'v{major}.{minor}.{patch}'
+      stale_pr_age_days:
+        description: 'Days after which maven-release-schedule merges this PR unless it is a draft. Only used in the PR body; pass the same value as to maven-release-schedule.'
+        required: false
+        type: string
+        default: '7'
     secrets:
       release_pat:
         description: 'PAT used to check out, push the release branch and open the PR. The default GITHUB_TOKEN is typically blocked by branch protection or cannot trigger downstream workflows.'
@@ -45,6 +50,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # GITHUB_TOKEN approves the release PR. It is authored by the
+      # release_pat owner, who cannot approve their own PR.
+      pull-requests: write
     steps:
       - name: Checkout ${{ inputs.head_branch }}
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -134,8 +142,11 @@ jobs:
       - name: Open PR against ${{ inputs.head_branch }}
         env:
           GH_TOKEN: ${{ secrets.release_pat }}
+          APPROVE_TOKEN: ${{ github.token }}
+          STALE_PR_AGE_DAYS: ${{ inputs.stale_pr_age_days }}
         run: |
-          gh pr create \
+          set -euo pipefail
+          pr_url=$(gh pr create \
             -B "${{ inputs.head_branch }}" \
             -H "${{ steps.branch.outputs.release_branch }}" \
             -t "[${{ inputs.release_type }}] Release ${{ steps.version.outputs.release_version }}" \
@@ -143,4 +154,16 @@ jobs:
 
           To change the release type, edit the title's \`[${{ inputs.release_type }}]\` tag to \`[major]\`, \`[minor]\` or \`[patch]\` - the version and this branch update automatically.
 
-          **This PR must be merged manually.** Merging it tags \`${{ steps.tag.outputs.tag }}\` (adjusted if you edited the type tag), deploys to Maven Central, and opens a follow-up PR advancing \`${{ inputs.head_branch }}\` to the next SNAPSHOT (that one auto-merges)."
+          > [!NOTE]
+          > This PR is approved automatically. The release schedule merges it once it has been open for ${STALE_PR_AGE_DAYS} day(s). If you close it, the schedule opens a new one on its next run. To hold the release back, convert this PR to a draft instead.
+
+          Merging it tags \`${{ steps.tag.outputs.tag }}\` (adjusted if you edited the type tag), deploys to Maven Central, and opens a follow-up PR advancing \`${{ inputs.head_branch }}\` to the next SNAPSHOT (that one auto-merges).")
+          echo "Opened $pr_url"
+
+          # Needs the repo/org setting "Allow GitHub Actions to create and
+          # approve pull requests". The PR stays open either way, so a failed
+          # approval only warns.
+          if ! GH_TOKEN="$APPROVE_TOKEN" gh pr review "$pr_url" --approve \
+              --body "Approved automatically: release version bump opened by the release workflow."; then
+            echo "::warning::Could not approve $pr_url as github-actions[bot]."
+          fi
