@@ -34,6 +34,12 @@ you only need to set it once per repo, on whichever of these workflows you call 
 
 Opens a release PR against `head_branch` (default `develop`) with the version bumped from the
 latest `vX.Y.Z` tag according to `release_type`.
+Right after opening the PR, `GITHUB_TOKEN` approves it as `github-actions[bot]`, since the
+`release_pat` owner who authored it cannot. That needs the repo/org setting "Allow GitHub Actions to
+create and approve pull requests" and `pull-requests: write` granted by the caller, as shown below.
+The PR body notes that the release schedule (section 4) merges it after `stale_pr_age_days`
+(default `7`) unless it is a draft, and opens a new one if it is closed. If you override
+`stale_pr_age_days` in the schedule, pass the same value here so the note matches.
 
 ```yaml
 name: Prepare Release
@@ -50,6 +56,9 @@ on:
 
 jobs:
   prepare-release:
+    permissions:
+      contents: read
+      pull-requests: write   # GITHUB_TOKEN approves the release PR
     uses: secure-software-engineering/actions/.github/workflows/maven-release-prepare.yml@develop
     with:
       release_type: ${{ inputs.release_type }}
@@ -117,10 +126,14 @@ the org restricts it), and `pull-requests: write` granted by the caller as shown
 ## 4. `maven-release-schedule/action.yml`
 
 Runs on a cron. Opens a `patch` release PR (via `maven-release-prepare` above) once there are
-unreleased commits on `head_branch` and the oldest one has aged past `release_ready_age_days`,
+unreleased commits on `head_branch` and the oldest one has waited past `release_ready_age_days`
+(counted from the later of its commit date and the latest release tag's creation),
 skipping if a bot-authored `release/prep-*` PR is already open. Separately, auto-merges any open
-`release/prep-*` PR once it's aged past `stale_pr_age_days`, provided it isn't a draft and has no
-real merge conflicts.
+`release/prep-*` PR - scheduled or started by hand - once it's aged past `stale_pr_age_days`,
+provided it isn't a draft, has no real merge conflicts, and changes nothing but `<version>` elements
+in `pom.xml` files. Right before merging it approves the PR again as `github-actions[bot]`, in case
+a later push dismissed the approval given when it was opened. Convert a release PR to a draft to
+hold it back.
 
 ```yaml
 name: Release Schedule
@@ -131,6 +144,9 @@ on:
 
 jobs:
   schedule:
+    permissions:
+      contents: read
+      pull-requests: write   # GITHUB_TOKEN approves the release PRs
     uses: secure-software-engineering/actions/.github/workflows/maven-release-schedule.yml@develop
     secrets:
       release_pat: ${{ secrets.AUTO_MERGE_PAT }}
