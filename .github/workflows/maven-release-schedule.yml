@@ -230,15 +230,26 @@ jobs:
             # Approve only a pure version bump: every changed file is a
             # pom.xml and every changed line is a <version> element. Anything
             # else pushed to the release branch needs a human review.
-            files_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/files" | jq -s 'add')
+            # Diff the fixed head_sha, not the PR's live head, so a push
+            # landing after the state read above cannot slip past the check.
+            # Three-dot compare diffs from the merge base, i.e. only the PR's
+            # own changes. The compare API lists at most 300 files; a list
+            # that long is treated as unexpected rather than trusted.
+            # A failed call yields null, which the filter below rejects; empty
+            # output would instead read as "nothing unexpected".
+            files_json=$(gh api "repos/$GITHUB_REPOSITORY/compare/${HEAD_BRANCH}...${head_sha}" | jq '.files') \
+              || files_json=null
             unexpected=$(echo "$files_json" | jq -r '
+              if type != "array" then "no file list returned"
+              elif length == 0 then "no changed files"
+              elif length >= 300 then "more than 300 changed files" else
               .[] | select(
                 (.filename | test("(^|/)pom\\.xml$") | not)
                 or .status != "modified"
                 or (.patch == null)
                 or ([.patch | split("\n")[] | select(test("^[-+]"))]
                     | any(test("^[-+]\\s*<version>[^<]*</version>\\s*$") | not))
-              ) | .filename')
+              ) | .filename end')
             if [ -n "$unexpected" ]; then
               echo "PR #$number changes more than <version> elements in pom.xml files, leaving open for manual review:"
               echo "$unexpected"
@@ -246,11 +257,15 @@ jobs:
             fi
 
             # Approve after update-branch, so that a "require approval of the
-            # most recent push" rule does not dismiss the approval. Needs the
-            # repo/org setting "Allow GitHub Actions to create and approve pull
-            # requests"; without it the merge below fails if a review is required.
-            if ! GH_TOKEN="$APPROVE_TOKEN" gh pr review "$number" --repo "$GITHUB_REPOSITORY" --approve \
-                --body "Approved by the release schedule: open for ${AGE_DAYS}+ day(s), not a draft, and only bumps <version> in pom.xml files."; then
+            # most recent push" rule does not dismiss the approval. commit_id
+            # pins the approval to the checked head_sha: if anything was
+            # pushed since, it approves that older commit, which does not
+            # count for the new head. Needs the repo/org setting "Allow GitHub
+            # Actions to create and approve pull requests"; without it the
+            # merge below fails if a review is required.
+            if ! GH_TOKEN="$APPROVE_TOKEN" gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$number/reviews" \
+                -f commit_id="$head_sha" -f event=APPROVE \
+                -f body="Approved by the release schedule: open for ${AGE_DAYS}+ day(s), not a draft, and only bumps <version> in pom.xml files." >/dev/null; then
               echo "Could not approve PR #$number as github-actions[bot], trying to merge anyway."
             fi
 
